@@ -1,0 +1,220 @@
+name: Build ZWRT F7005MV3 @ 3fe139f
+
+# 纯上游编译：克隆 fxfall/ZWRT，锁定到提交 3fe139f（对应 NARIO520 的
+# zwrt-F7005MV3-20261210-3fe139f 固件），不打补丁、不加 files/、不改源码，
+# 只用 target/device 三行 .config 选机型。
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "自定义发布 tag（留空则自动生成 zwrt-F7005MV3-<日期>-<sha>）"
+        required: false
+        default: ""
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - ".github/**"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-f7005mv3
+  cancel-in-progress: false
+
+env:
+  DEVICE: zte_f7005mv3
+  DEVICE_LABEL: F7005MV3
+  UPSTREAM: fxfall/ZWRT
+  # 锁定到指定提交：完整 sha，保证编出来就是 3fe139f 这个版本
+  UPSTREAM_REF: 3fe139f6bb9686812cc5bcd88f24d708f85eeb4a
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 355
+
+    steps:
+      - name: Show runner resources
+        run: |
+          nproc
+          free -h
+          df -h /
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
+            /opt/az /usr/share/swift /var/lib/docker /var/lib/containerd
+          sudo apt-get clean
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
+            gettext git libncurses-dev libssl-dev python3-distutils \
+            python3-setuptools rsync unzip zlib1g-dev file wget curl \
+            ca-certificates subversion libelf-dev swig time patch \
+            autoconf automake autopoint bzip2 libtool pkg-config libzstd-dev \
+            cpio device-tree-compiler lzma xz-utils
+          df -h /
+
+      - name: Clone upstream ${{ env.UPSTREAM }} @ 3fe139f
+        run: |
+          git clone "https://github.com/$UPSTREAM.git" ZWRT
+          cd ZWRT
+          git checkout "$UPSTREAM_REF"
+          echo "UPSTREAM_SHA=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          git log -1 --format='%h %ad %s' --date=iso
+          test "$(git rev-parse HEAD)" = "$UPSTREAM_REF"
+
+      - name: Verify upstream is unmodified
+        working-directory: ZWRT
+        run: |
+          if ! git diff --quiet; then
+            echo "::error::上游源码被修改，违背纯上游编译原则"
+            git diff --stat
+            exit 1
+          fi
+          echo "✓ 工作树干净，未对上游源码做任何修改"
+
+      - name: Fix broken luci feed pin
+        working-directory: ZWRT
+        run: |
+          # 上游 feeds.conf.default 里 pin 的 fxfall/luci@960e733f 已被远端
+          # force-push 抹掉（feeds update 报 upload-pack: not our ref），
+          # 这里把 pin 动态改写为 fxfall/luci 当前 master HEAD。
+          # 仅调整构建配置（feeds 版本指向），不动任何源码。
+          LUCI_SHA=$(git ls-remote https://github.com/fxfall/luci.git refs/heads/master | cut -f1)
+          test -n "$LUCI_SHA" || { echo "::error::无法解析 fxfall/luci master"; exit 1; }
+          sed -i "s|fxfall/luci.git^[0-9a-f]\{40\}|fxfall/luci.git^${LUCI_SHA}|" feeds.conf.default
+          grep "src-git luci" feeds.conf.default
+
+      - name: Update and install feeds
+        working-directory: ZWRT
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Restore download cache
+        uses: actions/cache@v4
+        with:
+          path: ZWRT/dl
+          key: zwrt-dl-${{ env.DEVICE }}-${{ github.run_id }}
+          restore-keys: |
+            zwrt-dl-${{ env.DEVICE }}-
+
+      - name: Configure ${{ env.DEVICE_LABEL }}
+        working-directory: ZWRT
+        run: |
+          cat > .config <<EOF
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y
+          CONFIG_TARGET_ROOTFS_INITRAMFS=y
+          EOF
+          make defconfig
+          grep -E '^CONFIG_TARGET_(zte|zte_zx279133|zte_zx279133_DEVICE|ROOTFS_INITRAMFS)' .config | sort
+          test "$(grep -c "^CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y$" .config)" -eq 1
+          test "$(grep -c '^CONFIG_TARGET_ROOTFS_INITRAMFS=y$' .config)" -eq 1
+
+      - name: Download sources
+        working-directory: ZWRT
+        run: make -j"$(nproc)" download
+
+      - name: Build firmware
+        working-directory: ZWRT
+        run: |
+          set -o pipefail
+          make -j"$(nproc)" 2>&1 | tee build.log
+          df -h /
+
+      - name: Collect images
+        working-directory: ZWRT
+        run: |
+          mkdir -p ../out
+          find bin/targets -type f -print | sort
+          find bin/targets -type f \( -name '*sysupgrade*' -o -name '*.itb' \
+            -o -name 'sha256sums' -o -name '*.manifest' -o -name 'profiles.json' \) \
+            -exec cp -v {} ../out/ \;
+          ls -lh ../out
+          echo "IMAGE_COUNT=$(find ../out -type f | wc -l)" >> "$GITHUB_ENV"
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-${{ env.DEVICE_LABEL }}-${{ env.UPSTREAM_SHA }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.run_number }}
+          path: ZWRT/build.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Publish release
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CUSTOM_TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          TAG="$CUSTOM_TAG"
+          if [ -z "$TAG" ]; then
+            TAG="zwrt-${DEVICE_LABEL}-$(date -u +%Y%m%d)-${UPSTREAM_SHA}"
+          fi
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+
+          ASSETS=$(cd out && ls -1 | sed 's/^/- `/; s/$/`/')
+          NOTES=$(cat <<EOF
+          **${DEVICE_LABEL}** 固件，纯上游编译（未对源码做任何修改）。
+
+          | 项目 | 内容 |
+          |---|---|
+          | 上游 | [\`${UPSTREAM}\`](https://github.com/${UPSTREAM}) \`${UPSTREAM_SHA}\` |
+          | 设备 | \`${DEVICE}\` |
+          | 构建 | [run #${{ github.run_number }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) |
+
+          ### 产物
+
+          ${ASSETS}
+
+          \`*sysupgrade.bin\` 用于网页升级，\`*initramfs.itb\` 用于 TTL/TFTP 内存引导救砖。
+          刷机前请阅读上游 [docs/README.md](https://github.com/${UPSTREAM}/blob/${UPSTREAM_REF}/docs/README.md) 的分区红线。
+          > 注：上游 feeds 的 luci feed pin 在远端已失效，构建时已改写为 fxfall/luci 当前 master；仅调整构建配置，源码零改动。
+          EOF
+          )
+
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            echo "release $TAG 已存在，覆盖资产"
+            gh release upload "$TAG" out/* --repo "$REPO" --clobber
+          else
+            gh release create "$TAG" out/* --repo "$REPO" \
+              --title "ZWRT ${DEVICE_LABEL} ${TAG}" \
+              --notes "$NOTES" \
+              --target main \
+              --latest
+          fi
+          echo "https://github.com/${{ github.repository }}/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### ZWRT ${DEVICE_LABEL} @ 3fe139f"
+            echo ""
+            echo "- 上游: \`${UPSTREAM}@${UPSTREAM_SHA}\`"
+            echo "- 设备: \`${DEVICE}\`"
+            echo "- 结果: ${{ job.status }}"
+            echo "- 产物数: ${IMAGE_COUNT:-0}"
+            echo "- Release: ${RELEASE_TAG:-（未发布）}"
+          } >> "$GITHUB_STEP_SUMMARY"
